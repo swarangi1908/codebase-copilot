@@ -1,0 +1,37 @@
+[project]
+name = "codebase-copilot"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["copilot-core", "copilot-api", "copilot-worker"]
+
+[dependency-groups]
+dev = ["httpx2", "mypy", "pytest", "ruff"]
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = ["packages/core", "services/api", "services/worker"]
+
+[tool.uv.sources]
+copilot-core = { workspace = true }
+copilot-api = { workspace = true }
+copilot-worker = { workspace = true }
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+strict = true
+files = ["packages/core/src", "services/api/src", "services/worker/src"]
+
+[[tool.mypy.overrides]]
+module = ["celery.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["packages/core/tests", "services/api/tests", "services/worker/tests"]
+addopts = "--import-mode=importlib"

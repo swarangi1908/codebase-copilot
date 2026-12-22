@@ -1,0 +1,2 @@
+# Linux line endings everywhere, so files checked out on Windows still work in containers.
+* text=auto eol=lf

@@ -1,0 +1,68 @@
+# Ports are bound to 127.0.0.1, so nothing is reachable from outside your laptop.
+name: codebase-copilot
+
+x-env: &env
+  DATABASE_URL: postgresql+psycopg://copilot:copilot@postgres:5432/copilot
+  REDIS_URL: redis://redis:6379/0
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: copilot
+      POSTGRES_PASSWORD: copilot
+      POSTGRES_DB: copilot
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      # -h makes this wait for the real server, not the temporary one used during first-time setup.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "copilot"]
+      interval: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes  # queued jobs survive a restart
+    volumes: ["redisdata:/data"]
+    ports: ["127.0.0.1:6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 20
+
+  api:
+    build:
+      context: ..
+      dockerfile: infra/python.Dockerfile
+      target: api
+    command: sh -c "alembic -c packages/core/alembic.ini upgrade head && exec uvicorn copilot_api.main:app --host 0.0.0.0 --port 8000"
+    environment: *env
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+      interval: 3s
+      retries: 20
+
+  worker:
+    build:
+      context: ..
+      dockerfile: infra/python.Dockerfile
+      target: worker
+    environment: *env
+    depends_on:
+      api: { condition: service_healthy }  # the API applies migrations first
+
+  web:
+    build:
+      context: ..
+      dockerfile: infra/web.Dockerfile
+    ports: ["127.0.0.1:8080:80"]
+    depends_on:
+      api: { condition: service_healthy }
+
+volumes:
+  pgdata:
+  redisdata:

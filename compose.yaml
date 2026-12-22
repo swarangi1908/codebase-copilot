@@ -1,0 +1,3 @@
+# Lets `docker compose up` work from the repo root.
+include:
+  - infra/docker-compose.yml
