@@ -29,6 +29,7 @@ class RepoOut(BaseModel):
     default_branch: str | None
     last_commit_sha: str | None
     status: str
+    embedding_model: str | None
     created_at: datetime
 
 

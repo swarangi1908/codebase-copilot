@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -11,6 +12,12 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://copilot:copilot@localhost:5432/copilot"
     redis_url: str = "redis://localhost:6379/0"
     clone_timeout_seconds: int = 300
+    # Below Celery's one-hour redelivery window, so a slow job is never started twice.
+    index_timeout_seconds: int = 2700
+    max_files: int = 5000
+    max_file_bytes: int = 500_000
+    chunking: Literal["symbol", "fixed"] = "symbol"
+    gemini_api_key: str = ""  # without a key, repos get keyword and symbol search only
 
 
 @lru_cache

@@ -51,7 +51,10 @@ services:
       context: ..
       dockerfile: infra/python.Dockerfile
       target: worker
-    environment: *env
+    environment:
+      <<: *env
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}  # from .env in the repo root
+      CHUNKING: ${CHUNKING:-symbol}
     depends_on:
       api: { condition: service_healthy }  # the API applies migrations first
 

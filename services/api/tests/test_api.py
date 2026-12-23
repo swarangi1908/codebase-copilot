@@ -3,7 +3,7 @@ from collections.abc import Iterator
 
 import pytest
 from copilot_api.main import app, get_enqueue
-from copilot_core.models import IndexJob, JobStatus
+from copilot_core.models import IndexJob, JobStatus, Repo, RepoStatus
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -75,3 +75,44 @@ def test_bad_url_creates_nothing(client: TestClient, session: Session) -> None:
 
 def test_unknown_repo_is_404(client: TestClient) -> None:
     assert client.get(f"/api/repos/{uuid.uuid4()}").status_code == 404
+
+
+def finish(session: Session, job_id: uuid.UUID, repo_status: RepoStatus) -> None:
+    job = session.get_one(IndexJob, job_id)
+    job.status = JobStatus.DONE
+    session.get_one(Repo, job.repo_id).status = repo_status
+    session.commit()
+
+
+def test_only_indexed_repos_are_left_alone(
+    client: TestClient, session: Session, queued: list[uuid.UUID]
+) -> None:
+    client.post("/api/repos", json={"url": URL})
+    finish(session, queued[0], RepoStatus.CLONED)  # a week 1 repo has no index yet
+    assert client.post("/api/repos", json={"url": URL}).status_code == 202
+    finish(session, queued[1], RepoStatus.READY)
+    assert client.post("/api/repos", json={"url": URL}).status_code == 200
+    assert len(queued) == 2
+
+
+def test_latest_job_reports_progress(
+    client: TestClient, session: Session, queued: list[uuid.UUID]
+) -> None:
+    repo_id = client.post("/api/repos", json={"url": URL}).json()["repo"]["id"]
+    job = session.get_one(IndexJob, queued[0])
+    job.files_done, job.files_total = 3, 10
+    session.commit()
+    body = client.get(f"/api/repos/{repo_id}/jobs/latest").json()
+    assert (body["files_done"], body["files_total"]) == (3, 10)
+    assert client.get(f"/api/repos/{uuid.uuid4()}/jobs/latest").status_code == 404
+
+
+def test_reindex_queues_one_job_at_a_time(
+    client: TestClient, session: Session, queued: list[uuid.UUID]
+) -> None:
+    repo_id = client.post("/api/repos", json={"url": URL}).json()["repo"]["id"]
+    assert client.post(f"/api/repos/{repo_id}/reindex").status_code == 200
+    finish(session, queued[0], RepoStatus.READY)
+    assert client.post(f"/api/repos/{repo_id}/reindex").status_code == 202
+    assert len(queued) == 2
+    assert client.post(f"/api/repos/{uuid.uuid4()}/reindex").status_code == 404

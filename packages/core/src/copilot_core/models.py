@@ -1,15 +1,21 @@
 import uuid
 from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import DateTime, ForeignKey, Index, MetaData, String, Text, func, text
+from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from copilot_core.embeddings import EMBEDDING_DIMENSIONS
 
 
 class RepoStatus(StrEnum):
     PENDING = "pending"
     INDEXING = "indexing"
-    CLONED = "cloned"  # Week 1 stops here. Week 2 adds "ready" once parsing and embedding exist.
+    CLONED = "cloned"  # left over from before indexing existed; adding the repo again indexes it
+    READY = "ready"
     FAILED = "failed"
 
 
@@ -40,6 +46,8 @@ class Repo(Base):
     default_branch: Mapped[str | None] = mapped_column(Text)
     last_commit_sha: Mapped[str | None] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(20), default=RepoStatus.PENDING)
+    # The model behind this repo's vectors. Null means keyword and symbol search only.
+    embedding_model: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -64,3 +72,83 @@ class IndexJob(Base):
     files_done: Mapped[int] = mapped_column(default=0, server_default="0")
     error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class File(Base):
+    __tablename__ = "files"
+    __table_args__ = (Index("uq_files_repo_id_path", "repo_id", "path", unique=True),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    repo_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("repos.id", ondelete="CASCADE"))
+    path: Mapped[str] = mapped_column(Text)
+    language: Mapped[str] = mapped_column(String(20))
+    sha: Mapped[str] = mapped_column(String(64))  # SHA-256 of the content
+    size_bytes: Mapped[int]
+    # Kept because the clone is deleted; the code viewer and the agent read files from here.
+    content: Mapped[str] = mapped_column(Text)
+
+
+class Symbol(Base):
+    __tablename__ = "symbols"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    file_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("files.id", ondelete="CASCADE"), index=True
+    )
+    parent_symbol_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("symbols.id", ondelete="CASCADE"), index=True
+    )
+    name: Mapped[str] = mapped_column(Text, index=True)
+    kind: Mapped[str] = mapped_column(String(20))
+    signature: Mapped[str] = mapped_column(Text)
+    docstring: Mapped[str | None] = mapped_column(Text)
+    start_line: Mapped[int]
+    end_line: Mapped[int]
+
+
+class Chunk(Base):
+    __tablename__ = "chunks"
+    __table_args__ = (
+        Index(
+            "ix_chunks_embedding",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
+        Index("ix_chunks_tsv", "tsv", postgresql_using="gin"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    file_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("files.id", ondelete="CASCADE"), index=True
+    )
+    symbol_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("symbols.id", ondelete="CASCADE"), index=True
+    )
+    start_line: Mapped[int]
+    end_line: Mapped[int]
+    content: Mapped[str] = mapped_column(Text)
+    embedding: Mapped[Any | None] = mapped_column(Vector(EMBEDDING_DIMENSIONS))
+    tsv: Mapped[Any] = mapped_column(TSVECTOR)
+
+
+class Edge(Base):
+    """A call or import. The source is a line in a file; src_symbol_id is null at module level."""
+
+    __tablename__ = "edges"
+    __table_args__ = (Index("ix_edges_repo_id_dst_name", "repo_id", "dst_name"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    repo_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("repos.id", ondelete="CASCADE"))
+    file_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("files.id", ondelete="CASCADE"), index=True
+    )
+    src_symbol_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("symbols.id", ondelete="CASCADE"), index=True
+    )
+    dst_name: Mapped[str] = mapped_column(Text)
+    dst_symbol_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("symbols.id", ondelete="CASCADE"), index=True
+    )
+    kind: Mapped[str] = mapped_column(String(20))
+    line: Mapped[int]

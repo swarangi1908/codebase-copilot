@@ -13,7 +13,7 @@ class ClonedRepo:
     path: Path
     commit_sha: str
     default_branch: str
-    file_count: int
+    files: list[str]  # git-tracked paths, relative to `path`
 
 
 def clone_repo(
@@ -30,7 +30,13 @@ def clone_repo(
 
     def git(*args: str) -> str:
         return subprocess.run(
-            ["git", *args], env=env, timeout=timeout, check=True, capture_output=True, text=True
+            ["git", *args],
+            env=env,
+            timeout=timeout,
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
         ).stdout
 
     try:
@@ -48,7 +54,7 @@ def clone_repo(
         raise CloneError(f"Cloning took longer than {timeout} seconds") from exc
     except subprocess.CalledProcessError as exc:
         raise CloneError(_explain(exc.stderr or "")) from exc
-    return ClonedRepo(dest, sha, branch, files.count("\0"))
+    return ClonedRepo(dest, sha, branch, files.split("\0")[:-1])
 
 
 def _explain(stderr: str) -> str:

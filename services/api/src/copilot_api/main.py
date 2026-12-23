@@ -73,7 +73,7 @@ def add_repo(
 ) -> RepoWithJob:
     """Add a repo and queue its index job.
 
-    Adding a known repo returns it unchanged (200), unless its last job failed, which retries it.
+    A repo that is already indexed, or being indexed, is returned unchanged (200).
     """
     try:
         parsed = parse_github_url(body.url)
@@ -88,10 +88,19 @@ def add_repo(
     # The row lock makes simultaneous requests for one repo take turns.
     repo = session.scalars(select(Repo).where(Repo.url == parsed.url).with_for_update()).one()
     job = latest_job(session, repo.id)
-    if job is not None and job.status != JobStatus.FAILED:
+    if repo.status == RepoStatus.READY or is_active(job):
         response.status_code = 200
         return to_response(repo, job)
+    return to_response(repo, start_job(session, repo, enqueue))
 
+
+def is_active(job: IndexJob | None) -> bool:
+    return job is not None and job.status in (JobStatus.QUEUED, JobStatus.RUNNING)
+
+
+def start_job(session: Session, repo: Repo, enqueue: Callable[[uuid.UUID], None]) -> IndexJob:
+    """Queue an index job. The caller holds the repo's row lock."""
+    previous_status = repo.status
     job = IndexJob(repo_id=repo.id)
     repo.status = RepoStatus.PENDING
     session.add(job)
@@ -104,10 +113,11 @@ def add_repo(
         logger.exception("Could not queue job %s", job.id)
         job.status = JobStatus.FAILED
         job.error = "Could not reach the job queue"
-        repo.status = RepoStatus.FAILED
+        was_ready = previous_status == RepoStatus.READY
+        repo.status = RepoStatus.READY if was_ready else RepoStatus.FAILED
         session.commit()
         raise HTTPException(503, "Could not queue the job. Try again shortly.") from exc
-    return to_response(repo, job)
+    return job
 
 
 @app.get("/api/repos/{repo_id}")
@@ -116,3 +126,27 @@ def get_repo(repo_id: uuid.UUID, session: SessionDep) -> RepoWithJob:
     if repo is None:
         raise HTTPException(404, "Repo not found")
     return to_response(repo, latest_job(session, repo_id))
+
+
+@app.get("/api/repos/{repo_id}/jobs/latest")
+def get_latest_job(repo_id: uuid.UUID, session: SessionDep) -> JobOut:
+    """Indexing progress: files_done of files_total."""
+    job = latest_job(session, repo_id)
+    if job is None:
+        raise HTTPException(404, "Repo not found")
+    return JobOut.model_validate(job)
+
+
+@app.post("/api/repos/{repo_id}/reindex", status_code=202)
+def reindex(
+    repo_id: uuid.UUID, session: SessionDep, enqueue: EnqueueDep, response: Response
+) -> RepoWithJob:
+    """Index the latest commit. If a job is already active, that one is returned (200)."""
+    repo = session.scalars(select(Repo).where(Repo.id == repo_id).with_for_update()).one_or_none()
+    if repo is None:
+        raise HTTPException(404, "Repo not found")
+    job = latest_job(session, repo_id)
+    if is_active(job):
+        response.status_code = 200
+        return to_response(repo, job)
+    return to_response(repo, start_job(session, repo, enqueue))

@@ -12,6 +12,8 @@ from copilot_core.db import get_engine, get_session_factory
 from sqlalchemy import create_engine, make_url, text
 from sqlalchemy.orm import Session
 
+os.environ["GEMINI_API_KEY"] = ""  # never spend real quota from a developer's .env
+
 ALEMBIC_INI = Path(__file__).parent / "packages/core/alembic.ini"
 
 

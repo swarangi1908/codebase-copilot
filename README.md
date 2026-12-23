@@ -3,8 +3,9 @@
 A web app and MCP server that index a GitHub repository and answer questions about it, citing the
 exact files and lines used.
 
-**Status: week 1 of 5.** You can add a public repo through the API, and a background worker clones
-it and records its commit. Parsing, search and answers come next.
+**Status: week 2 of 5.** You can add a public repo through the API, and a background worker indexes
+it: it splits the code by function and class, embeds each piece, and records who calls what. Search
+and answers come next.
 
 ## Run it
 
@@ -20,11 +21,41 @@ docker compose up --build
 | Web app | http://localhost:8080 |
 | API docs | http://localhost:8000/docs |
 
-Then, in a second terminal, clone a real repo through the whole stack:
+For semantic search, copy `.env.example` to `.env` and add a free
+[Gemini API key](https://aistudio.google.com) first. Without one, repos are indexed for keyword and
+symbol search only. Google may use free-tier requests to improve its products, so only index public
+code.
+
+Then, in a second terminal, index a real repo through the whole stack:
 
 ```bash
 ./infra/smoke.sh
 ```
+
+The free tier embeds about 100 chunks a minute, so a small library takes a minute or two and a large
+repo can take much longer. Vectors are cached in Redis for 30 days: a retry continues where it
+stopped, and a re-index only embeds what changed.
+
+## API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/api/repos` | Add a repo by URL and index it |
+| GET | `/api/repos/{id}` | The repo and its latest job |
+| GET | `/api/repos/{id}/jobs/latest` | Indexing progress: `files_done` of `files_total` |
+| POST | `/api/repos/{id}/reindex` | Index the latest commit |
+
+## How indexing works
+
+1. **Filter.** Vendored folders, lockfiles, binaries, minified files and files over 500 KB are skipped.
+2. **Parse.** tree-sitter finds the functions, classes and methods in Python, TypeScript and
+   JavaScript. Other text files, such as Markdown and YAML, are split by size.
+3. **Chunk.** Each function or method is one chunk; very long ones are cut between blocks. Set
+   `CHUNKING=fixed` for fixed-size windows, the baseline for the week 5 comparison.
+4. **Link.** Calls and imports are matched to symbols by name. There is no type checker, so an
+   ambiguous call keeps its name but gets no link.
+5. **Store.** The new index replaces the old one in a single transaction, so a failed re-index leaves
+   the old one working.
 
 ## Develop
 
@@ -60,7 +91,7 @@ apps/web/          React + TypeScript frontend
 services/api/      FastAPI app
 services/worker/   Celery indexing worker
 services/mcp/      MCP server (week 4)
-packages/core/     Shared Python: settings, models, migrations, cloning
+packages/core/     Shared Python: settings, models, cloning, parsing, embeddings
 evals/             Question set and runner (week 5)
 infra/             Dockerfiles, Compose services, smoke test
 ```
