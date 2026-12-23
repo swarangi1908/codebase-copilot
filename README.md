@@ -3,9 +3,8 @@
 A web app and MCP server that index a GitHub repository and answer questions about it, citing the
 exact files and lines used.
 
-**Status: week 2 of 5.** You can add a public repo through the API, and a background worker indexes
-it: it splits the code by function and class, embeds each piece, and records who calls what. Search
-and answers come next.
+**Status: week 3 of 5.** Through the API you can index a public repo, search it, and ask questions
+that get streamed, cited answers. The chat interface and the MCP server come next.
 
 ## Run it
 
@@ -21,8 +20,8 @@ docker compose up --build
 | Web app | http://localhost:8080 |
 | API docs | http://localhost:8000/docs |
 
-For semantic search, copy `.env.example` to `.env` and add a free
-[Gemini API key](https://aistudio.google.com) first. Without one, repos are indexed for keyword and
+For answers and semantic search, copy `.env.example` to `.env` and add a free
+[Gemini API key](https://aistudio.google.com) first. Without one, you get keyword and
 symbol search only. Google may use free-tier requests to improve its products, so only index public
 code.
 
@@ -30,6 +29,13 @@ Then, in a second terminal, index a real repo through the whole stack:
 
 ```bash
 ./infra/smoke.sh
+```
+
+Then ask it something, using the repo id that the smoke test printed:
+
+```bash
+curl -N http://localhost:8080/api/repos/<id>/ask -H 'Content-Type: application/json' \
+  -d '{"question": "Where is the signature checked?"}'
 ```
 
 The free tier embeds about 100 chunks a minute, so a small library takes a minute or two and a large
@@ -44,6 +50,11 @@ stopped, and a re-index only embeds what changed.
 | GET | `/api/repos/{id}` | The repo and its latest job |
 | GET | `/api/repos/{id}/jobs/latest` | Indexing progress: `files_done` of `files_total` |
 | POST | `/api/repos/{id}/reindex` | Index the latest commit |
+| GET | `/api/repos/{id}/search?q=&mode=` | Search results; mode is `hybrid`, `vector`, `keyword` or `symbol` |
+| POST | `/api/repos/{id}/ask` | Ask a question; the answer streams back as server-sent events |
+
+`ask` sends `start` (with a `conversation_id` to pass back for follow-up questions), then `tool`,
+`token` and `reset` (discard the text so far) as it works, and ends with `done` or `error`.
 
 ## How indexing works
 
@@ -56,6 +67,18 @@ stopped, and a re-index only embeds what changed.
    ambiguous call keeps its name but gets no link.
 5. **Store.** The new index replaces the old one in a single transaction, so a failed re-index leaves
    the old one working.
+
+## How answering works
+
+1. **Search.** Vector, keyword and symbol-name results are merged with Reciprocal Rank Fusion.
+2. **Look further.** The model can call `search_code`, `get_symbol`, `read_file`, `find_callers` and
+   `list_dir`, for at most six turns. They only read this repo's index.
+3. **Check citations.** While the answer streams, each `[path:start-end]` is checked against the
+   lines the model was shown. Unseen or invented ones are removed. This proves that the lines exist
+   and were read, not that they support the claim; the week 5 evals measure that.
+4. **Record.** Each question's tool calls, tokens, time and paid-tier cost go in `query_traces`.
+
+`LLM_MODELS` in `.env` lists the Gemini models to try, in order.
 
 ## Develop
 
@@ -91,7 +114,7 @@ apps/web/          React + TypeScript frontend
 services/api/      FastAPI app
 services/worker/   Celery indexing worker
 services/mcp/      MCP server (week 4)
-packages/core/     Shared Python: settings, models, cloning, parsing, embeddings
+packages/core/     Shared Python: settings, models, indexing, search, agent
 evals/             Question set and runner (week 5)
 infra/             Dockerfiles, Compose services, smoke test
 ```

@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class RepoCreate(BaseModel):
@@ -36,3 +36,19 @@ class RepoOut(BaseModel):
 class RepoWithJob(BaseModel):
     repo: RepoOut
     latest_job: JobOut | None
+
+
+class SearchHit(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    path: str
+    start_line: int
+    end_line: int
+    symbol: str | None
+    content: str
+    score: float
+
+
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    conversation_id: uuid.UUID | None = None  # leave out to start a new conversation

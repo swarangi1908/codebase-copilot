@@ -36,7 +36,10 @@ services:
       dockerfile: infra/python.Dockerfile
       target: api
     command: sh -c "alembic -c packages/core/alembic.ini upgrade head && exec uvicorn copilot_api.main:app --host 0.0.0.0 --port 8000"
-    environment: *env
+    environment:
+      <<: *env
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}  # from .env in the repo root
+      LLM_MODELS: ${LLM_MODELS:-gemini-3.5-flash-lite,gemini-3.1-flash-lite}
     ports: ["127.0.0.1:8000:8000"]
     depends_on:
       postgres: { condition: service_healthy }

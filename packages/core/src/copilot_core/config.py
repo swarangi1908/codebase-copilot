@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     max_file_bytes: int = 500_000
     chunking: Literal["symbol", "fixed"] = "symbol"
     gemini_api_key: str = ""  # without a key, repos get keyword and symbol search only
+    # Tried in order: when one is overloaded or out of quota, the next one answers.
+    llm_models: str = "gemini-3.5-flash-lite,gemini-3.1-flash-lite"
 
 
 @lru_cache

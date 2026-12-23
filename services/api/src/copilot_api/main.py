@@ -1,21 +1,29 @@
+import json
 import logging
 import uuid
 from collections.abc import Callable, Iterator
-from typing import Annotated
+from dataclasses import asdict
+from typing import Annotated, Any
 
 import redis
+from copilot_core.agent import Answer, Event, Reset, Token, ToolUse
+from copilot_core.chat import ask
 from copilot_core.config import get_settings
 from copilot_core.db import get_session_factory
+from copilot_core.embeddings import Embedder, EmbeddingError, GeminiEmbedder
 from copilot_core.github import parse_github_url
-from copilot_core.models import IndexJob, JobStatus, Repo, RepoStatus
-from fastapi import Depends, FastAPI, HTTPException, Response
+from copilot_core.llm import LLM, GeminiLLM, LLMError
+from copilot_core.models import Conversation, File, IndexJob, JobStatus, Repo, RepoStatus
+from copilot_core.search import SearchMode, search
+from fastapi import Depends, FastAPI, HTTPException, Query, Response
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from copilot_api.queue import enqueue_index_job
-from copilot_api.schemas import JobOut, RepoCreate, RepoOut, RepoWithJob
+from copilot_api.schemas import AskRequest, JobOut, RepoCreate, RepoOut, RepoWithJob, SearchHit
 
 logger = logging.getLogger(__name__)
 app = FastAPI(title="Codebase Copilot")
@@ -30,8 +38,22 @@ def get_enqueue() -> Callable[[uuid.UUID], None]:
     return enqueue_index_job
 
 
+def get_embedder() -> Embedder | None:
+    key = get_settings().gemini_api_key
+    # Someone is waiting for this one, so give up on a rate limit quickly.
+    return GeminiEmbedder(key, max_wait=5) if key else None
+
+
+def get_llm() -> LLM | None:
+    settings = get_settings()
+    models = [name.strip() for name in settings.llm_models.split(",") if name.strip()]
+    return GeminiLLM(settings.gemini_api_key, models) if settings.gemini_api_key else None
+
+
 SessionDep = Annotated[Session, Depends(get_session)]
 EnqueueDep = Annotated[Callable[[uuid.UUID], None], Depends(get_enqueue)]
+EmbedderDep = Annotated[Embedder | None, Depends(get_embedder)]
+LLMDep = Annotated[LLM | None, Depends(get_llm)]
 
 
 @app.get("/healthz")
@@ -150,3 +172,88 @@ def reindex(
         response.status_code = 200
         return to_response(repo, job)
     return to_response(repo, start_job(session, repo, enqueue))
+
+
+def indexed_repo(session: Session, repo_id: uuid.UUID) -> Repo:
+    """A repo that can be searched, which includes one being re-indexed."""
+    repo = session.get(Repo, repo_id)
+    if repo is None:
+        raise HTTPException(404, "Repo not found")
+    if session.scalar(select(File.id).where(File.repo_id == repo_id).limit(1)) is None:
+        raise HTTPException(409, "This repo is not indexed yet")
+    return repo
+
+
+@app.get("/api/repos/{repo_id}/search")
+def search_repo(
+    repo_id: uuid.UUID,
+    session: SessionDep,
+    embedder: EmbedderDep,
+    q: Annotated[str, Query(min_length=1, max_length=2000)],
+    mode: SearchMode = SearchMode.HYBRID,
+    limit: Annotated[int, Query(ge=1, le=50)] = 10,
+) -> list[SearchHit]:
+    """The raw search results behind an answer."""
+    repo = indexed_repo(session, repo_id)
+    try:
+        results = search(session, repo, q, embedder=embedder, mode=mode, limit=limit)
+    except EmbeddingError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    return [SearchHit.model_validate(result) for result in results]
+
+
+@app.post("/api/repos/{repo_id}/ask")
+def ask_repo(
+    repo_id: uuid.UUID, body: AskRequest, session: SessionDep, embedder: EmbedderDep, llm: LLMDep
+) -> StreamingResponse:
+    """Answer a question as server-sent events.
+
+    `start` (conversation_id), then any number of `tool`, `token` and `reset` (discard the text so
+    far), then either `done` (the full answer and its citations) or `error`.
+    """
+    repo = indexed_repo(session, repo_id)
+    if llm is None:
+        raise HTTPException(503, "GEMINI_API_KEY is not set")
+    if body.conversation_id is None:
+        conversation = Conversation(repo_id=repo_id)
+        session.add(conversation)
+        session.commit()
+    else:
+        existing = session.get(Conversation, body.conversation_id)
+        if existing is None or existing.repo_id != repo_id:
+            raise HTTPException(404, "Conversation not found")
+        conversation = existing
+
+    def events() -> Iterator[str]:
+        yield sse("start", {"conversation_id": str(conversation.id)})
+        # The request's own session may be closed by the time this runs.
+        with get_session_factory()() as own_session:
+            try:
+                for event in ask(
+                    own_session, repo, conversation, body.question, llm=llm, embedder=embedder
+                ):
+                    yield to_sse(event)
+            except LLMError as exc:
+                yield sse("error", {"message": str(exc)})
+            except Exception:
+                logger.exception("Could not answer a question about %s", repo.name)
+                yield sse("error", {"message": "Unexpected error; see logs"})
+
+    headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    return StreamingResponse(events(), media_type="text/event-stream", headers=headers)
+
+
+def sse(name: str, data: dict[str, Any]) -> str:
+    return f"event: {name}\ndata: {json.dumps(data)}\n\n"
+
+
+def to_sse(event: Event) -> str:
+    match event:
+        case Token():
+            return sse("token", {"text": event.text})
+        case ToolUse():
+            return sse("tool", asdict(event))
+        case Reset():
+            return sse("reset", {})
+        case Answer():
+            return sse("done", asdict(event))

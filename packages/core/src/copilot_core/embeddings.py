@@ -20,6 +20,10 @@ class EmbeddingError(Exception):
     """An embedding failure with a message that is safe to show to the user."""
 
 
+class DailyQuotaError(EmbeddingError):
+    """The free quota is gone until tomorrow, so waiting is no use."""
+
+
 class Embedder(Protocol):
     def embed(self, texts: list[str]) -> list[list[float]]: ...
 
@@ -29,15 +33,22 @@ def document_text(title: str, content: str) -> str:
     return f"title: {title} | text: {content}"[:MAX_TEXT_CHARS]
 
 
+def query_text(question: str) -> str:
+    """The format Google documents for searching code."""
+    return f"task: code retrieval | query: {question}"[:MAX_TEXT_CHARS]
+
+
 class GeminiEmbedder:
     def __init__(
         self,
         api_key: str,
         *,
+        max_wait: float = float("inf"),
         client: httpx.Client | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._api_key = api_key
+        self._max_wait = max_wait
         self._client = client or httpx.Client(timeout=60)
         self._sleep = sleep
 
@@ -59,6 +70,7 @@ class GeminiEmbedder:
         return vectors
 
     def _post(self, body: dict[str, Any]) -> dict[str, Any]:
+        waited = 0.0
         for attempt in range(MAX_ATTEMPTS):
             delay = min(2.0**attempt, 60.0)
             try:
@@ -75,17 +87,20 @@ class GeminiEmbedder:
                     result: dict[str, Any] = response.json()
                     return result
                 if response.status_code == 429:
-                    delay = _rate_limit_delay(response) or max(delay, 5.0)
+                    delay = rate_limit_delay(response) or max(delay, 5.0)
                 elif response.status_code < 500:
                     raise EmbeddingError(_explain(response))
                 logger.warning("Gemini returned %d", response.status_code)
+            if waited + delay > self._max_wait:
+                break
+            waited += delay
             if attempt + 1 < MAX_ATTEMPTS:
                 logger.info("Retrying in %.0f seconds", delay)
                 self._sleep(delay)
         raise EmbeddingError("Gemini is unavailable or rate limited. Try again later.")
 
 
-def _error(response: httpx.Response) -> dict[str, Any]:
+def error_body(response: httpx.Response) -> dict[str, Any]:
     try:
         error = response.json()["error"]
     except (ValueError, KeyError, TypeError):
@@ -93,13 +108,13 @@ def _error(response: httpx.Response) -> dict[str, Any]:
     return error if isinstance(error, dict) else {}
 
 
-def _rate_limit_delay(response: httpx.Response) -> float | None:
+def rate_limit_delay(response: httpx.Response) -> float | None:
     """How long Gemini asks us to wait. Raises if the daily quota is gone, as waiting is no use."""
     delay = None
-    for detail in _error(response).get("details", []):
+    for detail in error_body(response).get("details", []):
         for violation in detail.get("violations", []):
             if "PerDay" in violation.get("quotaId", ""):
-                raise EmbeddingError(
+                raise DailyQuotaError(
                     "Today's free Gemini quota is used up. Try again tomorrow; "
                     "finished work is kept."
                 )
@@ -109,7 +124,7 @@ def _rate_limit_delay(response: httpx.Response) -> float | None:
 
 
 def _explain(response: httpx.Response) -> str:
-    if response.status_code in (401, 403) or "API key" in _error(response).get("message", ""):
+    if response.status_code in (401, 403) or "API key" in error_body(response).get("message", ""):
         return "Gemini rejected the API key. Check GEMINI_API_KEY."
     logger.error("Gemini error: %s", response.text[:1000])
     return f"Gemini rejected the request (HTTP {response.status_code})"
