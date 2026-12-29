@@ -6,11 +6,13 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from copilot_api.main import app, get_embedder, get_llm
+from copilot_api.main import app
+from copilot_core.config import get_settings
 from copilot_core.embeddings import EMBEDDING_DIMENSIONS, EmbeddingError
 from copilot_core.files import SourceFile
 from copilot_core.llm import LLMError, Reply
-from copilot_core.models import Message, QueryTrace, Repo, RepoStatus
+from copilot_core.models import IndexJob, Message, QueryTrace, Repo, RepoStatus
+from copilot_core.providers import chat_llm, query_embedder
 from copilot_core.search import reciprocal_rank_fusion
 from copilot_core.tools import TOOL_DECLARATIONS, RepoTools
 from copilot_worker.store import index_file, replace_index
@@ -113,7 +115,7 @@ def repo(session: Session) -> Repo:
 
 @pytest.fixture
 def client(session: Session) -> Iterator[TestClient]:
-    app.dependency_overrides[get_embedder] = FakeEmbedder
+    app.dependency_overrides[query_embedder] = FakeEmbedder
     yield TestClient(app)
     app.dependency_overrides.clear()
 
@@ -125,7 +127,7 @@ def ask(
     question: str = "How are tokens checked?",
     **body: Any,
 ) -> list[tuple[str, dict[str, Any]]]:
-    app.dependency_overrides[get_llm] = lambda: llm
+    app.dependency_overrides[chat_llm] = lambda: llm
     response = client.post(f"/api/repos/{repo.id}/ask", json={"question": question, **body})
     assert response.status_code == 200, response.text
     assert response.headers["content-type"].startswith("text/event-stream")
@@ -166,7 +168,7 @@ def test_search_survives_odd_input_and_missing_vectors(client: TestClient, repo:
     url = f"/api/repos/{repo.id}/search"
     for query in ("a & | ! ( :* '", "???", "\u65e5\u672c\u8a9e"):
         assert client.get(url, params={"q": query}).status_code == 200
-    app.dependency_overrides[get_embedder] = BrokenEmbedder
+    app.dependency_overrides[query_embedder] = BrokenEmbedder
     assert client.get(url, params={"q": "validate_token"}).json()
     assert client.get(url, params={"q": "x", "mode": "vector"}).status_code == 503
 
@@ -302,9 +304,9 @@ def test_requests_that_cannot_be_answered(client: TestClient, session: Session, 
     def status(repo_id: uuid.UUID, **body: Any) -> int:
         return client.post(f"/api/repos/{repo_id}/ask", json={"question": "x", **body}).status_code
 
-    app.dependency_overrides[get_llm] = lambda: None
+    app.dependency_overrides[chat_llm] = lambda: None
     assert status(repo.id) == 503
-    app.dependency_overrides[get_llm] = lambda: FakeLLM("x")
+    app.dependency_overrides[chat_llm] = lambda: FakeLLM("x")
     assert status(uuid.uuid4()) == 404
     assert status(repo.id, question="") == 422
     assert status(repo.id, conversation_id=str(uuid.uuid4())) == 404
@@ -312,3 +314,73 @@ def test_requests_that_cannot_be_answered(client: TestClient, session: Session, 
     session.add(unindexed)
     session.commit()
     assert status(unindexed.id) == 409
+
+
+# --- Code viewer and symbol search ---
+
+
+def test_files(client: TestClient, repo: Repo) -> None:
+    url = f"/api/repos/{repo.id}/files"
+    body = client.get(url, params={"path": "src/app.py", "start": 4, "end": 5}).json()
+    assert body == {
+        "path": "src/app.py",
+        "language": "python",
+        "start_line": 4,
+        "total_lines": 13,
+        "content": "class Server:\n    def handle(self, request):",
+    }
+    assert client.get(url, params={"path": "src/app.py"}).json()["content"] == FILES["src/app.py"]
+    assert client.get(url, params={"path": "secret.py"}).status_code == 404
+
+
+def test_symbols(client: TestClient, repo: Repo) -> None:
+    url = f"/api/repos/{repo.id}/symbols"
+    [found] = client.get(url, params={"name": "HAND"}).json()
+    assert (found["name"], found["parent"], found["path"]) == ("handle", "Server", "src/app.py")
+    names = [symbol["name"] for symbol in client.get(url, params={"name": "er"}).json()]
+    assert names == ["inner", "other", "Server"]
+    assert client.get(url, params={"name": "%"}).json() == []
+
+
+def test_list_repos_shows_the_newest_job(client: TestClient, session: Session, repo: Repo) -> None:
+    for status in ("failed", "done"):
+        session.add(IndexJob(repo_id=repo.id, status=status))
+        session.commit()
+    listed = client.get("/api/repos").json()
+    assert [item["repo"]["name"] for item in listed] == ["demo/repo", "other/repo"]
+    assert listed[0]["latest_job"]["status"] == "done"
+    assert listed[1]["latest_job"] is None
+
+
+# --- The public demo ---
+
+
+@pytest.fixture
+def demo(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("DEMO", "true")
+    monkeypatch.setenv("DEMO_QUESTIONS_PER_MINUTE", "2")
+    monkeypatch.setenv("DEMO_QUESTIONS_PER_DAY", "1000000")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+def test_demo_is_limited_and_reuses_answers(client: TestClient, repo: Repo, demo: None) -> None:
+    assert client.get("/api/config").json()["demo"] is True
+    assert client.post("/api/repos", json={"url": "https://github.com/a/b"}).status_code == 403
+    assert client.post(f"/api/repos/{repo.id}/reindex").status_code == 403
+
+    client.headers["x-forwarded-for"] = str(uuid.uuid4())  # a new visitor every run
+    llm = FakeLLM("A secret [src/auth.py:4-6].")
+    first = ask(client, repo, llm, "How?")
+    again = ask(client, repo, llm, "  how? ")
+    assert len(llm.requests) == 1
+    assert again[-1] == first[-1]
+
+    conversation = again[0][1]["conversation_id"]
+    ask(client, repo, llm, "And then?", conversation_id=conversation)
+    assert len(llm.requests[-1][0]) == 3  # the cached exchange is part of the conversation
+
+    response = client.post(f"/api/repos/{repo.id}/ask", json={"question": "One more?"})
+    assert response.status_code == 429
+    assert ask(client, repo, llm, "how?")[-1] == first[-1]  # cached answers are always free

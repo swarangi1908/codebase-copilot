@@ -1,1 +1,90 @@
 @import "tailwindcss";
+
+@theme {
+  --color-ink: #101418;
+  --color-mark: #ffd84a; /* the highlighter: cited code, everywhere it appears */
+  --color-code: #0f1419;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    background: white;
+    color: var(--color-ink);
+    color-scheme: light;
+  }
+  button {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
+  }
+  :focus-visible {
+    outline: 2px solid #2563eb;
+    outline-offset: 2px;
+  }
+  progress {
+    accent-color: var(--color-ink);
+  }
+}
+
+@layer components {
+  .field {
+    @apply rounded-lg border border-slate-400 bg-white px-4 py-2.5 text-base text-ink placeholder:text-slate-500 disabled:bg-slate-100;
+  }
+  .button {
+    @apply min-h-11 shrink-0 rounded-lg bg-ink px-5 py-2.5 font-semibold text-white hover:bg-slate-700 disabled:bg-slate-300 disabled:text-slate-600;
+  }
+  .citation {
+    @apply rounded px-1.5 py-0.5 font-mono text-[13px] break-all text-ink;
+  }
+
+  /* Markdown from the model */
+  .answer {
+    @apply space-y-4 leading-relaxed break-words;
+    :is(h1, h2, h3, h4) {
+      @apply font-bold;
+    }
+    ul {
+      @apply list-disc space-y-2 pl-5;
+    }
+    ol {
+      @apply list-decimal space-y-2 pl-5;
+    }
+    :not(pre) > code {
+      @apply rounded bg-slate-100 px-1 py-0.5 font-mono text-[0.9em];
+    }
+    pre {
+      @apply overflow-x-auto rounded-lg bg-code p-4 font-mono text-[13px] text-slate-200;
+    }
+    table {
+      @apply block overflow-x-auto text-sm;
+    }
+    :is(th, td) {
+      @apply border border-slate-200 px-3 py-1.5 text-left;
+    }
+    a {
+      @apply underline underline-offset-4;
+    }
+  }
+
+  .appear-late {
+    animation: appear 0.3s 4s both;
+  }
+}
+
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0s !important;
+  }
+}

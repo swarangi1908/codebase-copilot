@@ -52,3 +52,26 @@ class SearchHit(BaseModel):
 class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     conversation_id: uuid.UUID | None = None  # leave out to start a new conversation
+
+
+class ConfigOut(BaseModel):
+    demo: bool  # repos cannot be added
+    can_ask: bool
+
+
+class FileOut(BaseModel):
+    path: str
+    language: str
+    start_line: int
+    total_lines: int
+    content: str
+
+
+class SymbolOut(BaseModel):
+    name: str
+    kind: str
+    parent: str | None
+    signature: str
+    path: str
+    start_line: int
+    end_line: int

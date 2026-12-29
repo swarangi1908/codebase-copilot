@@ -2,7 +2,7 @@
 name = "codebase-copilot"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["copilot-core", "copilot-api", "copilot-worker"]
+dependencies = ["copilot-core", "copilot-api", "copilot-worker", "copilot-mcp"]
 
 [dependency-groups]
 dev = ["httpx2", "mypy", "pytest", "ruff"]
@@ -11,12 +11,13 @@ dev = ["httpx2", "mypy", "pytest", "ruff"]
 package = false
 
 [tool.uv.workspace]
-members = ["packages/core", "services/api", "services/worker"]
+members = ["packages/core", "services/api", "services/worker", "services/mcp"]
 
 [tool.uv.sources]
 copilot-core = { workspace = true }
 copilot-api = { workspace = true }
 copilot-worker = { workspace = true }
+copilot-mcp = { workspace = true }
 
 [tool.ruff]
 line-length = 100
@@ -26,12 +27,12 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.mypy]
 strict = true
-files = ["packages/core/src", "services/api/src", "services/worker/src"]
+files = ["packages/core/src", "services/api/src", "services/worker/src", "services/mcp/src"]
 
 [[tool.mypy.overrides]]
 module = ["celery.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
-testpaths = ["packages/core/tests", "services/api/tests", "services/worker/tests"]
+testpaths = ["packages/core/tests", "services/api/tests", "services/worker/tests", "services/mcp/tests"]
 addopts = "--import-mode=importlib"

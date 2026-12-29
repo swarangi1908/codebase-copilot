@@ -1,0 +1,37 @@
+# The free live demo: https://render.com/docs/blueprint-spec
+# Both services deploy from main, and only after GitHub Actions passes.
+services:
+  - type: web
+    name: codebase-copilot-api-swarangi
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerfilePath: ./infra/python.Dockerfile
+    dockerContext: .
+    healthCheckPath: /livez # not /healthz, which would use up the free database and Redis quotas
+    autoDeployTrigger: checksPass
+    envVars:
+      - key: DEMO
+        value: "true"
+      - key: WEB_ORIGIN
+        value: https://codebase-copilot-swarangi.onrender.com
+      # Render asks for these three when you create the blueprint.
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+
+  - type: web
+    name: codebase-copilot-swarangi
+    runtime: static
+    rootDir: apps/web
+    buildCommand: npm ci && npm run build
+    staticPublishPath: ./dist
+    autoDeployTrigger: checksPass
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: VITE_API_URL
+        value: https://codebase-copilot-api-swarangi.onrender.com

@@ -45,14 +45,7 @@ def ask(
             session, repo, question, llm=llm, embedder=embedder, trace=trace, history=history
         ):
             if isinstance(event, Answer):
-                session.add(
-                    Message(
-                        conversation_id=conversation.id,
-                        role="assistant",
-                        content=event.text,
-                        citations=[asdict(citation) for citation in event.citations],
-                    )
-                )
+                session.add(_answer_message(conversation, event))
                 session.commit()
             yield event
     except GeneratorExit:
@@ -64,6 +57,25 @@ def ask(
     finally:
         session.rollback()
         _save_trace(session, asked.id, trace, error)
+
+
+def save_exchange(
+    session: Session, conversation: Conversation, question: str, answer: Answer
+) -> None:
+    """Record a question that was answered from the cache, so follow-ups still have context."""
+    session.add(Message(conversation_id=conversation.id, role="user", content=question))
+    session.commit()  # separately, because messages are ordered by time
+    session.add(_answer_message(conversation, answer))
+    session.commit()
+
+
+def _answer_message(conversation: Conversation, answer: Answer) -> Message:
+    return Message(
+        conversation_id=conversation.id,
+        role="assistant",
+        content=answer.text,
+        citations=[asdict(citation) for citation in answer.citations],
+    )
 
 
 def _save_trace(session: Session, message_id: uuid.UUID, trace: Trace, error: str | None) -> None:

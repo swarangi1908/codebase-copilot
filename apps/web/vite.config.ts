@@ -7,5 +7,5 @@ const api = "http://localhost:8000";
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: { proxy: { "/api": api, "/healthz": api } },
-  test: { environment: "jsdom" },
+  test: { environment: "jsdom", include: ["src/**/*.test.{ts,tsx}"] },
 });

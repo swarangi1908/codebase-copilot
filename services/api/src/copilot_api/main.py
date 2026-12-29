@@ -7,26 +7,54 @@ from typing import Annotated, Any
 
 import redis
 from copilot_core.agent import Answer, Event, Reset, Token, ToolUse
-from copilot_core.chat import ask
+from copilot_core.chat import ask, save_exchange
 from copilot_core.config import get_settings
 from copilot_core.db import get_session_factory
-from copilot_core.embeddings import Embedder, EmbeddingError, GeminiEmbedder
+from copilot_core.embeddings import Embedder, EmbeddingError
 from copilot_core.github import parse_github_url
-from copilot_core.llm import LLM, GeminiLLM, LLMError
-from copilot_core.models import Conversation, File, IndexJob, JobStatus, Repo, RepoStatus
+from copilot_core.llm import LLM, LLMError
+from copilot_core.models import (
+    Conversation,
+    File,
+    IndexJob,
+    JobStatus,
+    Repo,
+    RepoStatus,
+    Symbol,
+)
+from copilot_core.providers import chat_llm, query_embedder
 from copilot_core.search import SearchMode, search
-from fastapi import Depends, FastAPI, HTTPException, Query, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select, text
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import case, func, select, text
+from sqlalchemy.dialects.postgresql import distinct_on, insert
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
+from copilot_api.demo import cache_answer, cached_answer, check_limits
 from copilot_api.queue import enqueue_index_job
-from copilot_api.schemas import AskRequest, JobOut, RepoCreate, RepoOut, RepoWithJob, SearchHit
+from copilot_api.schemas import (
+    AskRequest,
+    ConfigOut,
+    FileOut,
+    JobOut,
+    RepoCreate,
+    RepoOut,
+    RepoWithJob,
+    SearchHit,
+    SymbolOut,
+)
 
 logger = logging.getLogger(__name__)
 app = FastAPI(title="Codebase Copilot")
+if get_settings().web_origin:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[get_settings().web_origin.rstrip("/")],
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"],
+    )
 
 
 def get_session() -> Iterator[Session]:
@@ -38,22 +66,28 @@ def get_enqueue() -> Callable[[uuid.UUID], None]:
     return enqueue_index_job
 
 
-def get_embedder() -> Embedder | None:
-    key = get_settings().gemini_api_key
-    # Someone is waiting for this one, so give up on a rate limit quickly.
-    return GeminiEmbedder(key, max_wait=5) if key else None
-
-
-def get_llm() -> LLM | None:
-    settings = get_settings()
-    models = [name.strip() for name in settings.llm_models.split(",") if name.strip()]
-    return GeminiLLM(settings.gemini_api_key, models) if settings.gemini_api_key else None
-
-
 SessionDep = Annotated[Session, Depends(get_session)]
 EnqueueDep = Annotated[Callable[[uuid.UUID], None], Depends(get_enqueue)]
-EmbedderDep = Annotated[Embedder | None, Depends(get_embedder)]
-LLMDep = Annotated[LLM | None, Depends(get_llm)]
+EmbedderDep = Annotated[Embedder | None, Depends(query_embedder)]
+LLMDep = Annotated[LLM | None, Depends(chat_llm)]
+
+
+def not_in_demo() -> None:
+    if get_settings().demo:
+        raise HTTPException(403, "This demo only has the repos listed here")
+
+
+@app.get("/livez")
+def livez() -> dict[str, str]:
+    """Is the process up? Hosts poll this constantly, so it leaves the database and Redis alone:
+    both have free tiers that count usage."""
+    return {"status": "ok"}
+
+
+@app.get("/api/config")
+def config() -> ConfigOut:
+    settings = get_settings()
+    return ConfigOut(demo=settings.demo, can_ask=bool(settings.gemini_api_key))
 
 
 @app.get("/healthz")
@@ -89,7 +123,7 @@ def to_response(repo: Repo, job: IndexJob | None) -> RepoWithJob:
     )
 
 
-@app.post("/api/repos", status_code=202)
+@app.post("/api/repos", status_code=202, dependencies=[Depends(not_in_demo)])
 def add_repo(
     body: RepoCreate, session: SessionDep, enqueue: EnqueueDep, response: Response
 ) -> RepoWithJob:
@@ -142,6 +176,22 @@ def start_job(session: Session, repo: Repo, enqueue: Callable[[uuid.UUID], None]
     return job
 
 
+@app.get("/api/repos")
+def list_repos(session: SessionDep) -> list[RepoWithJob]:
+    """Every repo with its latest job, newest first."""
+    newest = (
+        select(IndexJob)
+        .ext(distinct_on(IndexJob.repo_id))
+        .order_by(IndexJob.repo_id, IndexJob.created_at.desc())
+        .subquery()
+    )
+    job = aliased(IndexJob, newest)
+    rows = session.execute(
+        select(Repo, job).outerjoin(job, job.repo_id == Repo.id).order_by(Repo.created_at.desc())
+    )
+    return [to_response(repo, latest) for repo, latest in rows]
+
+
 @app.get("/api/repos/{repo_id}")
 def get_repo(repo_id: uuid.UUID, session: SessionDep) -> RepoWithJob:
     repo = session.get(Repo, repo_id)
@@ -159,7 +209,7 @@ def get_latest_job(repo_id: uuid.UUID, session: SessionDep) -> JobOut:
     return JobOut.model_validate(job)
 
 
-@app.post("/api/repos/{repo_id}/reindex", status_code=202)
+@app.post("/api/repos/{repo_id}/reindex", status_code=202, dependencies=[Depends(not_in_demo)])
 def reindex(
     repo_id: uuid.UUID, session: SessionDep, enqueue: EnqueueDep, response: Response
 ) -> RepoWithJob:
@@ -187,6 +237,7 @@ def indexed_repo(session: Session, repo_id: uuid.UUID) -> Repo:
 @app.get("/api/repos/{repo_id}/search")
 def search_repo(
     repo_id: uuid.UUID,
+    request: Request,
     session: SessionDep,
     embedder: EmbedderDep,
     q: Annotated[str, Query(min_length=1, max_length=2000)],
@@ -194,6 +245,7 @@ def search_repo(
     limit: Annotated[int, Query(ge=1, le=50)] = 10,
 ) -> list[SearchHit]:
     """The raw search results behind an answer."""
+    check_limits(request, "search", per_minute=30, per_day=1000)
     repo = indexed_repo(session, repo_id)
     try:
         results = search(session, repo, q, embedder=embedder, mode=mode, limit=limit)
@@ -204,7 +256,12 @@ def search_repo(
 
 @app.post("/api/repos/{repo_id}/ask")
 def ask_repo(
-    repo_id: uuid.UUID, body: AskRequest, session: SessionDep, embedder: EmbedderDep, llm: LLMDep
+    repo_id: uuid.UUID,
+    body: AskRequest,
+    request: Request,
+    session: SessionDep,
+    embedder: EmbedderDep,
+    llm: LLMDep,
 ) -> StreamingResponse:
     """Answer a question as server-sent events.
 
@@ -214,6 +271,14 @@ def ask_repo(
     repo = indexed_repo(session, repo_id)
     if llm is None:
         raise HTTPException(503, "GEMINI_API_KEY is not set")
+    # Follow-up questions depend on what came before, so only first questions are cached.
+    is_first = body.conversation_id is None
+    saved = cached_answer(repo, body.question) if is_first else None
+    if saved is None:
+        settings = get_settings()
+        check_limits(
+            request, "ask", settings.demo_questions_per_minute, settings.demo_questions_per_day
+        )
     if body.conversation_id is None:
         conversation = Conversation(repo_id=repo_id)
         session.add(conversation)
@@ -229,9 +294,16 @@ def ask_repo(
         # The request's own session may be closed by the time this runs.
         with get_session_factory()() as own_session:
             try:
+                if saved is not None:
+                    save_exchange(own_session, conversation, body.question, saved)
+                    yield to_sse(Token(saved.text))
+                    yield to_sse(saved)
+                    return
                 for event in ask(
                     own_session, repo, conversation, body.question, llm=llm, embedder=embedder
                 ):
+                    if is_first and isinstance(event, Answer):
+                        cache_answer(repo, body.question, event)
                     yield to_sse(event)
             except LLMError as exc:
                 yield sse("error", {"message": str(exc)})
@@ -257,3 +329,62 @@ def to_sse(event: Event) -> str:
             return sse("reset", {})
         case Answer():
             return sse("done", asdict(event))
+
+
+@app.get("/api/repos/{repo_id}/files")
+def get_file(
+    repo_id: uuid.UUID,
+    session: SessionDep,
+    path: str,
+    start: Annotated[int, Query(ge=1)] = 1,
+    end: Annotated[int | None, Query(ge=1)] = None,
+) -> FileOut:
+    """A file for the code viewer, or some of its lines."""
+    file = session.scalar(select(File).where(File.repo_id == repo_id, File.path == path))
+    if file is None:
+        raise HTTPException(404, "File not found")
+    lines = file.content.split("\n")
+    shown = lines[start - 1 : end]
+    return FileOut(
+        path=file.path,
+        language=file.language,
+        start_line=start,
+        total_lines=len(lines),
+        content="\n".join(shown),
+    )
+
+
+@app.get("/api/repos/{repo_id}/symbols")
+def find_symbols(
+    repo_id: uuid.UUID,
+    session: SessionDep,
+    name: Annotated[str, Query(min_length=1, max_length=200)],
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> list[SymbolOut]:
+    """Symbols whose name contains the text: exact matches first, then those starting with it."""
+    parent = aliased(Symbol)
+    lowered = func.lower(Symbol.name)
+    wanted = name.strip().lower()
+    closeness = case(
+        (lowered == wanted, 0), (lowered.startswith(wanted, autoescape=True), 1), else_=2
+    )
+    rows = session.execute(
+        select(Symbol, File.path, parent.name)
+        .join(File, Symbol.file_id == File.id)
+        .outerjoin(parent, Symbol.parent_symbol_id == parent.id)
+        .where(File.repo_id == repo_id, lowered.contains(wanted, autoescape=True))
+        .order_by(closeness, func.length(Symbol.name), Symbol.name, File.path, Symbol.start_line)
+        .limit(limit)
+    )
+    return [
+        SymbolOut(
+            name=symbol.name,
+            kind=symbol.kind,
+            parent=parent_name,
+            signature=symbol.signature,
+            path=path,
+            start_line=symbol.start_line,
+            end_line=symbol.end_line,
+        )
+        for symbol, path, parent_name in rows
+    ]
