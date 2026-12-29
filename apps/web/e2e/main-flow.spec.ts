@@ -15,6 +15,11 @@ test("add a repo, find a symbol, ask a question and open its citation", async ({
     }),
   );
 
+  // Without a key, as in GitHub Actions, the app would switch the question box off.
+  await page.route("**/api/config", (route) =>
+    route.fulfill({ json: { demo: false, can_ask: true } }),
+  );
+
   await page.goto("/");
   await page.getByLabel("Public GitHub repository").fill(`https://github.com/${REPO}`);
   await page.getByRole("button", { name: "Add repository" }).click();
